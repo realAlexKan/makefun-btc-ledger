@@ -1,0 +1,1 @@
+{"description":"BTC Ledger paper-trading bot: trade ETH/SOL/RAY vs BTC, keep the most BTC","engines":{"node":">=22.18"},"license":"MIT","name":"btc-ledger","private":true,"scripts":{"backtest":"node backtest.ts eval","demo":"node main.ts","fetch-data":"node fetch-data.ts","sweep":"node backtest.ts sweep"},"type":"module","version":"1.0.0"}
