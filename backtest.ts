@@ -1,138 +1,106 @@
-// Backtest harness for BTC Ledger (btc-ledger/v1 scoring).
-// Score = final BTC * (1 - max peak-to-trough drawdown on close-marked equity).
-// Execution: signals computed at candle close, filled at next candle open.
-// Fees: 0.3% of traded BTC notional per side. Final liquidation at last close.
-import { createBot, DEFAULT_PARAMS } from "./main.ts";
-import type { Candle, Order, Params } from "./main.ts";
+// Backtest harness for BTC Ledger v2 (btc-ledger/v1 scoring).
+// Drives the stream bot (main.ts createStreamBot) through an exact-integer
+// replication of the harness market: 1 BTC start (1e12 pBTC), buys/sells as
+// whole percents of total holdings filling at the next step's open with a
+// 0.3% fee, final liquidation at latest closes, score = floor(F * (1 - D)).
+// Windows are 288 steps with no warmup, exactly as graded.
+//
+//   node backtest.ts eval              synthetic + real (data/real-klines.json)
+//   node backtest.ts practice <kitdir> kit practice window
+//   node backtest.ts sweep             small parameter sweep on synthetic
+import { createStreamBot } from "./main.ts";
+import type { Decision, Params } from "./main.ts";
 import { readFileSync, existsSync } from "node:fs";
+import { gunzipSync } from "node:zlib";
 
 const ASSETS = ["ETH", "SOL", "RAY"];
-const FEE = 0.003;
+const STEP_MS = 900000;
+const SCALE = 1000000000000n;
 
-interface SimResult {
-  score: number;
-  finalBtc: number;
-  maxDrawdown: number;
-  maxDrawdownIntrabar: number;
-  trades: number;
-  feesPaid: number;
-  equityCurve: number[];
-}
+interface StepCandle { o: bigint; h: bigint; l: bigint; c: bigint }
+interface WindowData { name: string; startT: number; steps: Record<string, StepCandle>[] }
+interface FCandle { t: number; o: number; h: number; l: number; c: number; v: number }
 
-type DecideFn = (ctx: {
-  index: number;
-  totalCandles: number;
-  candles: Record<string, Candle[]>;
-  equityBtc: number;
-  cashBtc: number;
-  positions: Record<string, number>;
-}) => Order[];
+function value(q: bigint, p: bigint): bigint { return (q * p) / SCALE; }
 
-function simulate(candles: Record<string, Candle[]>, decide: DecideFn, warmup: number): SimResult {
-  const total = Math.min(...ASSETS.map((a) => candles[a].length));
-  let cash = 1;
-  const units: Record<string, number> = { ETH: 0, SOL: 0, RAY: 0 };
-  let pending: Order[] = [];
+function runWindow(win: WindowData, makeBot: () => (line: string) => Decision) {
+  const decide = makeBot();
+  let cash = SCALE;
+  const qty: Record<string, bigint> = { ETH: 0n, SOL: 0n, RAY: 0n };
+  const latestClose: Record<string, bigint> = { ETH: 0n, SOL: 0n, RAY: 0n };
+  interface Pending { side: "buy" | "sell"; spend: bigint; qtySell: bigint; asset: string; decidedStep: number }
+  let pending: Pending[] = [];
   let trades = 0;
-  let feesPaid = 0;
-  const equityCurve: number[] = [];
-  let peak = 1;
-  let maxDD = 0;
-  let peakIB = 1;
-  let maxDDIB = 0;
-
-  const equityAt = (i: number, useLow: boolean) => {
-    let eq = cash;
-    for (const a of ASSETS) eq += units[a] * (useLow ? candles[a][i].l : candles[a][i].c);
-    return eq;
+  const equityCurve: bigint[] = [SCALE];
+  const totalHoldings = (): bigint => {
+    let e = cash;
+    for (const a of ASSETS) if (qty[a] > 0n && latestClose[a] > 0n) e += value(qty[a], latestClose[a]);
+    return e;
   };
-
-  for (let i = 0; i < total; i++) {
-    // Fill pending orders at this candle's open.
-    for (const ord of pending) {
-      const px = candles[ord.asset][i].o;
-      if (ord.side === "buy") {
-        const spend = Math.min(ord.btcAmount, cash);
-        if (spend <= 0) continue;
-        const fee = spend * FEE;
-        feesPaid += fee;
-        units[ord.asset] += (spend - fee) / px;
-        cash -= spend;
-        trades++;
+  const nSteps = win.steps.length;
+  for (let s = 0; s < nSteps; s++) {
+    const step = win.steps[s];
+    for (const pd of pending) {
+      const candle = step[pd.asset];
+      if (!candle || pd.decidedStep !== s - 1) continue;
+      if (pd.side === "buy") {
+        const q = (((pd.spend * 9970n) / 10000n) * SCALE) / candle.o;
+        if (q > 0n) { qty[pd.asset] += q; cash -= pd.spend; trades++; }
       } else {
-        const heldValue = units[ord.asset] * px;
-        const sellValue = Math.min(ord.btcAmount, heldValue);
-        if (sellValue <= 0) continue;
-        const sellUnits = sellValue / px;
-        const fee = sellValue * FEE;
-        feesPaid += fee;
-        units[ord.asset] -= sellUnits;
-        cash += sellValue - fee;
-        trades++;
+        const sold = pd.qtySell < qty[pd.asset] ? pd.qtySell : qty[pd.asset];
+        if (sold > 0n) { cash += (value(sold, candle.o) * 9970n) / 10000n; qty[pd.asset] -= sold; trades++; }
       }
     }
     pending = [];
-
-    const eq = equityAt(i, false);
-    equityCurve.push(eq);
-    if (eq > peak) peak = eq;
-    maxDD = Math.max(maxDD, 1 - eq / peak);
-    const eqLow = equityAt(i, true);
-    if (eq > peakIB) peakIB = eq;
-    maxDDIB = Math.max(maxDDIB, 1 - eqLow / peakIB);
-
-    if (i < warmup || i >= total - 1) continue;
-    const slice: Record<string, Candle[]> = {};
-    for (const a of ASSETS) slice[a] = candles[a].slice(0, i + 1);
-    const positions: Record<string, number> = {};
-    for (const a of ASSETS) positions[a] = units[a] * candles[a][i].c;
-    pending = decide({ index: i, totalCandles: total, candles: slice, equityBtc: eq, cashBtc: cash, positions });
-  }
-
-  // Final liquidation at last close.
-  const last = total - 1;
-  for (const a of ASSETS) {
-    if (units[a] > 0) {
-      const v = units[a] * candles[a][last].c;
-      cash += v * (1 - FEE);
-      feesPaid += v * FEE;
-      units[a] = 0;
+    for (const a of ASSETS) {
+      const candle = step[a];
+      if (!candle) continue;
+      latestClose[a] = candle.c;
+      const line = JSON.stringify({ asset: a, t: win.startT + s * STEP_MS, open: candle.o.toString(), high: candle.h.toString(), low: candle.l.toString(), close: candle.c.toString(), volume: "0" });
+      const d = decide(line);
+      if (s === nSteps - 1) continue;
+      const E = totalHoldings();
+      if (d.action === "buy" && Number.isInteger(d.pct) && d.pct >= 20 && d.pct <= 100) {
+        const spend = (E * BigInt(d.pct)) / 100n;
+        let pendSpend = 0n;
+        for (const pd of pending) if (pd.side === "buy") pendSpend += pd.spend;
+        if (spend <= cash - pendSpend && spend > 0n) pending.push({ side: "buy", spend, qtySell: 0n, asset: a, decidedStep: s });
+      } else if (d.action === "sell" && Number.isInteger(d.pct) && d.pct >= 20 && d.pct <= 100) {
+        let qSell = (((E * BigInt(d.pct)) / 100n) * SCALE) / candle.c;
+        if (qSell >= qty[a]) qSell = qty[a];
+        if (qSell > 0n && qty[a] > 0n) pending.push({ side: "sell", spend: 0n, qtySell: qSell, asset: a, decidedStep: s });
+      }
     }
+    equityCurve.push(totalHoldings());
   }
-  const finalBtc = cash;
-  if (finalBtc > peak) peak = finalBtc;
-  maxDD = Math.max(maxDD, 1 - finalBtc / peak);
-  return { score: finalBtc * (1 - maxDD), finalBtc, maxDrawdown: maxDD, maxDrawdownIntrabar: maxDDIB, trades, feesPaid, equityCurve };
+  let F = cash;
+  for (const a of ASSETS) if (qty[a] > 0n) F += (value(qty[a], latestClose[a]) * 9970n) / 10000n;
+  equityCurve.push(F);
+  let peak = equityCurve[0];
+  let worstNum = 1n, worstDen = 1n, first = true;
+  for (const e of equityCurve) {
+    if (e > peak) peak = e;
+    if (first || e * worstDen < worstNum * peak) { worstNum = e; worstDen = peak; first = false; }
+  }
+  const scoreP = (F * worstNum) / worstDen;
+  const eq = equityCurve.map((x) => Number(x) / 1e12);
+  let pk = 1, dd = 0;
+  for (const e of eq) { if (e > pk) pk = e; dd = Math.max(dd, 1 - e / pk); }
+  return { score: Number(scoreP) / 1e12, finalBtc: Number(F) / 1e12, maxDD: dd, trades };
 }
 
-// ---------- baselines ----------
-function holdBtc(): SimResult {
-  return { score: 1, finalBtc: 1, maxDrawdown: 0, maxDrawdownIntrabar: 0, trades: 0, feesPaid: 0, equityCurve: [] };
-}
-
-function emaCrossoverDecide(ctx: Parameters<DecideFn>[0]): Order[] {
-  const orders: Order[] = [];
-  const ema = (vals: number[], p: number) => {
-    const k = 2 / (p + 1);
-    let e = vals[0];
-    for (let i = 1; i < vals.length; i++) e = vals[i] * k + e * (1 - k);
-    return e;
-  };
-  const longs: string[] = [];
-  for (const a of ASSETS) {
-    const closes = ctx.candles[a].map((c) => c.c);
-    if (closes.length < 40) continue;
-    if (ema(closes, 8) > ema(closes, 32)) longs.push(a);
+function floatsToWindow(name: string, candles: Record<string, FCandle[]>, startIdx: number, len: number): WindowData {
+  const steps: Record<string, StepCandle>[] = [];
+  for (let i = 0; i < len; i++) {
+    const step: Record<string, StepCandle> = {};
+    for (const a of ASSETS) {
+      const c = candles[a][startIdx + i];
+      const conv = (x: number) => BigInt(Math.max(1, Math.round(x * 1e12)));
+      step[a] = { o: conv(c.o), h: conv(c.h), l: conv(c.l), c: conv(c.c) };
+    }
+    steps.push(step);
   }
-  const target = longs.length ? ctx.equityBtc / longs.length : 0;
-  for (const a of ASSETS) {
-    const pos = ctx.positions[a] || 0;
-    const want = longs.includes(a) ? target : 0;
-    const diff = want - pos;
-    if (diff > ctx.equityBtc * 0.02) orders.push({ asset: a, side: "buy", btcAmount: Math.min(diff, ctx.cashBtc) });
-    else if (diff < -ctx.equityBtc * 0.02) orders.push({ asset: a, side: "sell", btcAmount: -diff });
-  }
-  return orders;
+  return { name, startT: candles.ETH[startIdx].t, steps };
 }
 
 // ---------- synthetic regimes ----------
@@ -146,166 +114,144 @@ function mulberry32(seed: number) {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
-
 function gauss(rnd: () => number): number {
   let u = 0, v = 0;
   while (u === 0) u = rnd();
   while (v === 0) v = rnd();
   return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
 }
+const REGIMES = ["trendUp", "trendDown", "range", "crash", "chop", "vRecovery", "rotation", "flat", "spikeFade"];
 
-type Regime = "trendUp" | "trendDown" | "range" | "crash" | "chop" | "vRecovery" | "rotation";
-const REGIMES: Regime[] = ["trendUp", "trendDown", "range", "crash", "chop", "vRecovery", "rotation"];
-
-function genRegime(regime: Regime, seed: number, warmup: number, window: number): Record<string, Candle[]> {
+function genSynthetic(regime: string, seed: number, window = 288, pre = 0): WindowData {
   const rnd = mulberry32(seed);
-  const total = warmup + window;
+  const total = window + pre;
   const startPx: Record<string, number> = { ETH: 0.0277, SOL: 0.0016, RAY: 0.000012 };
   const baseVol: Record<string, number> = { ETH: 0.0016, SOL: 0.0024, RAY: 0.0032 };
-  const out: Record<string, Candle[]> = {};
   const leader = ASSETS[seed % 3];
   const second = ASSETS[(seed + 1) % 3];
+  const candles: Record<string, FCandle[]> = {};
+  const mkt: number[] = [];
+  for (let i = 0; i < total; i++) mkt.push(gauss(rnd));
   for (const a of ASSETS) {
-    const candles: Candle[] = [];
+    const arr: FCandle[] = [];
     let price = startPx[a];
-    let anchor = price;
-    for (let i = 0; i < total; i++) {
-      const inWindow = i >= warmup;
-      const wi = i - warmup;
-      let drift = 0;
-      let vol = baseVol[a];
-      if (inWindow) {
-        switch (regime) {
-          case "trendUp": drift = a === leader ? 0.0016 : a === second ? 0.0007 : -0.0002; break;
-          case "trendDown": drift = -0.0012; break;
-          case "range": drift = 0.02 * (anchor / price - 1); break;
-          case "crash": drift = wi >= 90 && wi < 130 ? -0.004 : wi >= 130 && wi < 170 ? 0.001 : 0.0002; vol = wi >= 90 && wi < 130 ? baseVol[a] * 2.2 : baseVol[a]; break;
-          case "chop": drift = 0; vol = baseVol[a] * 2.0; break;
-          case "vRecovery": drift = wi < 110 ? -0.0022 : 0.0026; break;
-          case "rotation": drift = wi < window / 2 ? (a === leader ? 0.0016 : -0.0003) : (a === second ? 0.0016 : -0.0003); break;
-        }
+    const anchor = price;
+    for (let ii = 0; ii < total; ii++) {
+      const i = ii - pre;
+      let drift = 0, vol = baseVol[a];
+      switch (regime) {
+        case "trendUp": drift = a === leader ? 0.0016 : a === second ? 0.0007 : -0.0002; break;
+        case "trendDown": drift = -0.0012; break;
+        case "range": drift = 0.02 * (anchor / price - 1); break;
+        case "crash": drift = i >= 90 && i < 130 ? -0.004 : i >= 130 && i < 170 ? 0.001 : 0.0002; vol = i >= 90 && i < 130 ? baseVol[a] * 2.2 : baseVol[a]; break;
+        case "chop": drift = 0; vol = baseVol[a] * 2.0; break;
+        case "vRecovery": drift = i < 110 ? -0.0022 : 0.0026; break;
+        case "rotation": drift = i < window / 2 ? (a === leader ? 0.0016 : -0.0003) : (a === second ? 0.0016 : -0.0003); break;
+        case "flat": drift = 0; vol = baseVol[a] * 0.6; break;
+        case "spikeFade": drift = a === leader ? (i >= 60 && i < 84 ? 0.006 : i >= 84 && i < 140 ? -0.0035 : 0) : -0.0002; break;
       }
-      const shock = gauss(rnd) * vol;
+      const shock = (0.55 * mkt[ii] + 0.835 * gauss(rnd)) * vol;
       const o = price;
       const c = price * Math.exp(drift + shock);
       const h = Math.max(o, c) * (1 + Math.abs(gauss(rnd)) * vol * 0.4);
       const l = Math.min(o, c) * (1 - Math.abs(gauss(rnd)) * vol * 0.4);
-      const trendBoost = drift > 0.001 ? 1.8 : 1;
-      const v = 100 * trendBoost * (0.5 + rnd());
-      candles.push({ t: i * 900000, o, h, l, c, v });
+      arr.push({ t: 1796084100000 + ii * STEP_MS, o, h, l, c, v: 0 });
       price = c;
     }
-    out[a] = candles;
+    candles[a] = arr;
   }
-  return out;
-}
-
-// ---------- evaluation ----------
-const WARMUP = 200;
-const WINDOW = 288; // 72h of 15m candles
-
-function evalSynthetic(params: Partial<Params>, seeds: number[]): { scores: number[]; byRegime: Record<string, number[]> } {
-  const scores: number[] = [];
-  const byRegime: Record<string, number[]> = {};
-  for (const regime of REGIMES) {
-    byRegime[regime] = [];
-    for (const seed of seeds) {
-      const data = genRegime(regime, seed * 7919 + regime.length * 131, WARMUP, WINDOW);
-      const bot = createBot(params);
-      const res = simulate(data, (ctx) => bot.onCandle(ctx), WARMUP);
-      scores.push(res.score);
-      byRegime[regime].push(res.score);
-    }
-  }
-  return { scores, byRegime };
-}
-
-function pct(sorted: number[], q: number): number {
-  const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor(q * sorted.length)));
-  return sorted[idx];
+  return floatsToWindow(`syn-${regime}-${seed}-pre${pre}`, candles, pre, window);
 }
 
 function summarize(scores: number[]) {
   const s = [...scores].sort((a, b) => a - b);
-  const mean = scores.reduce((x, y) => x + y, 0) / scores.length;
-  return { mean, p5: pct(s, 0.05), p25: pct(s, 0.25), median: pct(s, 0.5), min: s[0], max: s[s.length - 1], fracAbove1: scores.filter((x) => x > 1).length / scores.length };
+  const q = (f: number) => s[Math.min(s.length - 1, Math.max(0, Math.floor(f * s.length)))];
+  const frac = (t: number) => scores.filter((x) => x > t).length / scores.length;
+  return {
+    n: scores.length,
+    mean: scores.reduce((x, y) => x + y, 0) / scores.length,
+    median: q(0.5), p5: q(0.05), p95: q(0.95), min: s[0], max: s[s.length - 1],
+    gt105: frac(1.05), gt110: frac(1.10), gt120: frac(1.20),
+  };
+}
+function fmt(m: ReturnType<typeof summarize>): string {
+  return `n=${m.n} mean=${m.mean.toFixed(4)} med=${m.median.toFixed(4)} p5=${m.p5.toFixed(4)} p95=${m.p95.toFixed(4)} min=${m.min.toFixed(4)} max=${m.max.toFixed(4)} >1.05:${(m.gt105 * 100).toFixed(1)}% >1.10:${(m.gt110 * 100).toFixed(1)}% >1.20:${(m.gt120 * 100).toFixed(1)}%`;
+}
+function evalOn(windows: WindowData[], params?: Partial<Params>): number[] {
+  return windows.map((w) => runWindow(w, () => createStreamBot(params).decide).score);
 }
 
-function evalReal(params: Partial<Params>): { scores: number[]; details: string[] } | null {
-  const path = new URL("./data/real-klines.json", import.meta.url).pathname;
-  if (!existsSync(path)) return null;
-  const raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, Candle[]>;
-  const total = Math.min(...ASSETS.map((a) => raw[a].length));
-  const scores: number[] = [];
-  const details: string[] = [];
-  for (let start = WARMUP; start + WINDOW <= total; start += WINDOW) {
-    const slice: Record<string, Candle[]> = {};
-    for (const a of ASSETS) slice[a] = raw[a].slice(start - WARMUP, start + WINDOW);
-    const bot = createBot(params);
-    const res = simulate(slice, (ctx) => bot.onCandle(ctx), WARMUP);
-    const emaRes = simulate(slice, emaCrossoverDecide, WARMUP);
-    scores.push(res.score);
-    const d = new Date(raw.ETH[start].t).toISOString().slice(0, 10);
-    details.push(`${d}: bot=${res.score.toFixed(4)} (final ${res.finalBtc.toFixed(4)}, DD ${(res.maxDrawdown * 100).toFixed(2)}%, trades ${res.trades}) emaCross=${emaRes.score.toFixed(4)} hold=1.0000`);
+function loadPractice(kitDir: string): WindowData {
+  interface UsdCandle { t: number; o: string; h: string; l: string; c: string }
+  const loadUsd = (series: string): UsdCandle[] => gunzipSync(readFileSync(`${kitDir}/dataset/candles/${series}.ndjson.gz`)).toString("utf8").trim().split("\n").map((x) => JSON.parse(x));
+  const btc = loadUsd("BTC");
+  const byT: Record<string, Map<number, UsdCandle>> = {};
+  for (const a of ASSETS) byT[a] = new Map(loadUsd(a).map((c) => [c.t, c]));
+  const steps: Record<string, StepCandle>[] = [];
+  for (const b of btc) {
+    const bo = BigInt(b.o), bh = BigInt(b.h), bl = BigInt(b.l), bc = BigInt(b.c);
+    const step: Record<string, StepCandle> = {};
+    for (const a of ASSETS) {
+      const c = byT[a].get(b.t);
+      if (!c) continue;
+      const o = (BigInt(c.o) * SCALE) / bo;
+      const cl = (BigInt(c.c) * SCALE) / bc;
+      let h = (BigInt(c.h) * SCALE) / bl;
+      let l = (BigInt(c.l) * SCALE) / bh;
+      if (h < o) h = o; if (h < cl) h = cl;
+      if (l > o) l = o; if (l > cl) l = cl;
+      step[a] = { o, h, l, c: cl };
+    }
+    steps.push(step);
   }
-  return { scores, details };
+  return { name: "practice", startT: btc[0].t, steps };
 }
 
 function main() {
   const mode = process.argv[2] || "eval";
-  const seeds = Array.from({ length: 20 }, (_, i) => i + 1);
+  if (mode === "practice") {
+    const kitDir = process.argv[3];
+    if (!kitDir) { console.log("usage: node backtest.ts practice <kitdir>"); return; }
+    const win = loadPractice(kitDir);
+    const r = runWindow(win, () => createStreamBot().decide);
+    console.log(`practice: score=${r.score.toFixed(6)} final=${r.finalBtc.toFixed(6)} maxDD=${(r.maxDD * 100).toFixed(3)}% trades=${r.trades}`);
+    return;
+  }
+  const synTest: WindowData[] = [];
+  for (const r of REGIMES) for (let s = 101; s <= 140; s++) synTest.push(genSynthetic(r, s * 7919 + r.length * 131, 288, 0));
+  const synPre: WindowData[] = [];
+  for (const r of REGIMES) for (let s = 201; s <= 230; s++) synPre.push(genSynthetic(r, s * 7919 + r.length * 131, 288, 120));
 
   if (mode === "sweep") {
     const grid: Partial<Params>[] = [];
-    for (const maxExposure of [0.4, 0.6, 0.8])
-      for (const brakeDrawdown of [0.02, 0.03, 0.04])
-        for (const trailMult of [1.2, 1.5, 2.0])
-          for (const hurdle of [0.003, 0.004, 0.006])
-            grid.push({ maxExposure, brakeDrawdown, trailMult, hurdle });
+    for (const probeBase of [50, 65, 80])
+      for (const probeStop of [0.02, 0.03])
+        for (const retMidThr of [0.008, 0.012])
+          for (const requireBreakout of [true, false])
+            grid.push({ probeBase, probeStop, retMidThr, requireBreakout });
     const results = grid.map((g) => {
-      const { scores } = evalSynthetic(g, seeds);
-      const s = summarize(scores);
-      return { g, ...s };
+      const m = summarize(evalOn(synTest, g));
+      return { g, ...m, tail: m.gt105 + 2 * m.gt110 + 3 * m.gt120 };
     });
-    results.sort((a, b) => b.p5 - a.p5 || b.mean - a.mean);
-    console.log("Top 10 by worst-case (p5), then mean:");
-    for (const r of results.slice(0, 10)) {
-      console.log(JSON.stringify(r.g), `mean=${r.mean.toFixed(4)} p5=${r.p5.toFixed(4)} med=${r.median.toFixed(4)} min=${r.min.toFixed(4)} >1:${(r.fracAbove1 * 100).toFixed(0)}%`);
-    }
-    console.log("\nBottom 3:");
-    for (const r of results.slice(-3)) {
-      console.log(JSON.stringify(r.g), `mean=${r.mean.toFixed(4)} p5=${r.p5.toFixed(4)} med=${r.median.toFixed(4)} min=${r.min.toFixed(4)} >1:${(r.fracAbove1 * 100).toFixed(0)}%`);
-    }
+    results.sort((a, b) => b.tail - a.tail);
+    for (const r of results.slice(0, 10)) console.log(JSON.stringify(r.g), `tail=${r.tail.toFixed(3)} mean=${r.mean.toFixed(4)} p5=${r.p5.toFixed(4)} >1.2:${(r.gt120 * 100).toFixed(1)}%`);
     return;
   }
 
-  // eval mode: default params vs baselines
-  const { scores, byRegime } = evalSynthetic({}, seeds);
-  const s = summarize(scores);
-  console.log("=== Synthetic regimes (7 regimes x 20 seeds = 140 windows of 72h) ===");
-  console.log(`Bot (default params): mean=${s.mean.toFixed(4)} p5=${s.p5.toFixed(4)} p25=${s.p25.toFixed(4)} median=${s.median.toFixed(4)} min=${s.min.toFixed(4)} max=${s.max.toFixed(4)} frac>1=${(s.fracAbove1 * 100).toFixed(1)}%`);
-  for (const r of REGIMES) {
-    const rs = summarize(byRegime[r]);
-    console.log(`  ${r.padEnd(10)} mean=${rs.mean.toFixed(4)} median=${rs.median.toFixed(4)} min=${rs.min.toFixed(4)}`);
-  }
-  // EMA crossover baseline on same data
-  const emaScores: number[] = [];
-  for (const regime of REGIMES) for (const seed of seeds) {
-    const data = genRegime(regime, seed * 7919 + regime.length * 131, WARMUP, WINDOW);
-    emaScores.push(simulate(data, emaCrossoverDecide, WARMUP).score);
-  }
-  const es = summarize(emaScores);
-  console.log(`EMA crossover baseline: mean=${es.mean.toFixed(4)} p5=${es.p5.toFixed(4)} median=${es.median.toFixed(4)} min=${es.min.toFixed(4)} frac>1=${(es.fracAbove1 * 100).toFixed(1)}%`);
-  console.log(`Hold BTC baseline: 1.0000 everywhere`);
-
-  const real = evalReal({});
-  if (real) {
-    console.log("\n=== Real Binance 15m klines (ETHBTC/SOLBTC/RAYBTC), non-overlapping 72h windows ===");
-    for (const d of real.details) console.log("  " + d);
-    const rs = summarize(real.scores);
-    console.log(`Bot on real windows: mean=${rs.mean.toFixed(4)} median=${rs.median.toFixed(4)} min=${rs.min.toFixed(4)} max=${rs.max.toFixed(4)} frac>1=${(rs.fracAbove1 * 100).toFixed(1)}%`);
+  console.log("=== Synthetic test (9 regimes x 40 seeds = 360 windows, no warmup) ===");
+  console.log("bot: " + fmt(summarize(evalOn(synTest))));
+  console.log("=== Synthetic pre-trend test (9 x 30 = 270, 120 pre-steps discarded) ===");
+  console.log("bot: " + fmt(summarize(evalOn(synPre))));
+  const realPath = new URL("./data/real-klines.json", import.meta.url).pathname;
+  if (existsSync(realPath)) {
+    const real = JSON.parse(readFileSync(realPath, "utf8")) as Record<string, FCandle[]>;
+    const total = Math.min(...ASSETS.map((a) => real[a].length));
+    const wins: WindowData[] = [];
+    for (let start = 0; start + 288 <= total; start += 48) wins.push(floatsToWindow(`real@${start}`, real, start, 288));
+    console.log(`=== Real Binance windows (288 steps, stride 48, n=${wins.length}) ===`);
+    console.log("bot: " + fmt(summarize(evalOn(wins))));
   } else {
-    console.log("\nNo real-klines.json found; run fetch-data.ts first.");
+    console.log("\nNo data/real-klines.json found; run fetch-data.ts first.");
   }
 }
 

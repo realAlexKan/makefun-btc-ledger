@@ -1,80 +1,84 @@
-# BTC Ledger — Trade 3 Assets, Keep the Most BTC
+# BTC Ledger — Trade 3 Assets, Keep the Most BTC (v2)
 
-Paper-trading bot for the make.fun bounty **"BTC Ledger: Trade 3 Assets, Keep
+Paper-trading bot for the make.fun bounty **"BTC Ledger: Trade 14 Assets, Keep
 the Most BTC"** (`btc-ledger/v1`). Start with 1 BTC; trade ETH, SOL and RAY
 priced in BTC over 72 hours of 15-minute candles; long-only spot; 0.3% fee
-per side. Score = final BTC × (1 − max peak-to-trough drawdown).
+per side. Score = final BTC × (1 − max peak-to-trough drawdown). The final
+window is recorded after entries close (2026-12-11T12:15Z →
+2026-12-14T12:00Z); practice-window scores do not count toward the places.
 
-## Strategy
+## Strategy (v2)
 
-The score function punishes two things multiplicatively: fees (0.6% per
-round trip) and drawdowns. So the default position is BTC itself, and
-capital is deployed only when a move is strong enough to plausibly clear
-both hurdles:
+The graded window has no warmup candles and only the top places pay, so v2
+is built to detect trends within the first hours, size into them only after
+proof, and hold through ordinary pullbacks. All indicators are close-based
+— this feed's highs/lows are widened ratio extremes, which miscalibrate
+high/low ATR and high-breakouts.
 
-- **Entry (all must hold):** price above EMA32 and EMA96 with EMA8 > EMA32
-  (multi-timeframe alignment); EMA96 still rising over the last 24 candles;
-  8-hour momentum > +0.8%; trend strength (EMA8−EMA32)/price ≥ 0.6%; close
-  strictly above the prior 24-candle high (breakout); ATR(14) between 0.05%
-  and 1.2% of price (skip dead chop and blow-off volatility); volume above
-  1.15× its 20-candle average.
-- **Sizing:** assets ranked by trend strength; position size scales inversely
-  with ATR% toward a 0.4% volatility target; total exposure capped at 70% of
-  equity, 40% per asset. No pyramiding.
-- **Exits:** ATR trailing stop (1.8× ATR%, clamped to [0.8%, 2.5%]); hard
-  stop at −2% from entry; trend break (EMA8 < EMA32 after a 4-candle minimum
-  hold); time stop — exit positions still below +0.3% after 48 candles.
-- **Drawdown brake:** if portfolio equity falls 2.5% peak-to-trough, flatten
-  everything, halt new entries for 48 candles, then re-enter at half size
-  until equity makes a new peak.
-- **Window management:** per-asset 8-candle re-entry cooldown; no new
-  entries in the final 16 candles; flatten in the final 4.
+- **Trend entry (all must hold):** 24-step return > +1.0% and 48-step
+  return > +1.2%; price above EMA21; close above the prior 48 closes'
+  high; close-based volatility ≤ 0.9%/step; breadth (≥2 of 3 assets with
+  48-step return > +0.5%, waived for a solo +2.5% mover); asset's 48-step
+  return within 0.3% of the best asset's.
+- **Probe → add → hold:** entry at 65% of holdings (85% on a strong
+  +3% 48-step return, 100% for strong entries in the final 120 steps)
+  with a tight 3% probe stop. On proof (profit > 1.2%, 48-step return
+  > +2.5%, within 48 steps) add to 100%. After the add, exits are
+  catastrophic-only: 5% hard stop, or a profit lock (peak gain > 5%,
+  exit 4% below peak close). Backtests showed trailing/EMA exits give
+  back most of a real move on this data.
+- **Stale/switch exits:** positions below +0.5% after 64 steps are
+  exited; a losing position is exited when another asset passes the
+  trend gate 2% stronger. At most 4 trend probes; size shrinks 15% per
+  losing probe; no entries at ≥5.5% equity drawdown.
+- **Mean-reversion probes:** in range conditions (price >1.2% below
+  EMA32 with an uptick, 96-step return > −2%, vol ≤ 0.55%), buy 30%,
+  exit at +1.1%, EMA32 touch, −1.6% stop or 36 steps; max 4 trades,
+  1.5% cumulative loss budget. MR positions passing the trend gate are
+  promoted and topped up.
+- **Window management:** no entries in the final 6 steps; flatten in the
+  final 2.
 
 The bot is deterministic and makes no network calls. As graded, `main.ts`
 speaks the agent-fun/btc-ledger/v1 line protocol: one JSON candle line in
 on stdin, exactly one decision line out (`hold`, or `buy`/`sell` with a
 whole percent 20–100 of total holdings), simulating fills, fees and total
-holdings itself. The batch interface (`createBot().onCandle(ctx) -> Order[]`)
-is retained for `backtest.ts`, which drives the same strategy logic over
-full candle sets. See `main.ts` and `STRATEGY.md`.
+holdings itself. See `STRATEGY.md`.
 
 ## Backtest results
 
-Simulator (`backtest.ts`): signals at candle close, fills at next candle
-open, 0.3% fee per side on traded notional, equity marked at closes,
-drawdown on the close-marked curve, final liquidation at the last close.
+Simulator (`backtest.ts`): exact-integer replication of the harness market
+(pBTC accounting, next-open fills, 0.3% fee, score = floor(F × (1−D))),
+288-step windows with no warmup, exactly as graded. The simulator
+reproduces the v1 bot's server practice score to 6 decimals (0.984724).
 
-**Synthetic regimes** — 7 regimes (trend up/down, range, crash, chop,
-V-recovery, rotation) × 20 seeds = 140 independent 72h windows:
+**Practice window** (kit dataset, 2026-12-01 → 12-04; alts +7–10% vs BTC,
+mostly in the final 24h): **score 1.044045** (final 1.0659 BTC, max DD
+2.05%, 8 trades). Buy-and-hold ETH scores 1.0689; the hindsight-optimal
+all-in schedule scores 1.4292 (practice only — it cannot transfer to the
+future final window). The v1 bot scored 0.9847 here: its EMA96 warmup and
+1.2% ATR cap (this feed's widened highs/lows push ATR% to ~2.7% in fast
+moves) blocked most final-leg entries.
 
-| | mean | p5 | median | min | windows > 1 |
-|---|---|---|---|---|---|
-| This bot | 1.0739 | 0.9772 | 1.0000 | 0.9658 | 45% |
-| EMA 8/32 crossover | 1.0803 | 0.7658 | 0.9709 | 0.6449 | 45% |
-| Hold BTC | 1.0000 | 1.0000 | 1.0000 | 1.0000 | — |
+**Synthetic regimes** — 9 regimes (trend up/down, range, crash, chop,
+V-recovery, rotation, flat, spike-fade) × 40 held-out seeds = 360 windows:
 
-Per-regime means: trendUp 1.171, vRecovery 1.269, rotation 1.110,
-trendDown 1.000, crash 0.990, range 0.992, chop 0.987. The bot matches the
-EMA baseline's average while cutting its worst-case drawdown damage by an
-order of magnitude (p5 0.977 vs 0.766) — exactly the trade the scoring
-function rewards.
+| | mean | median | p5 | p95 | P(>1.10) | P(>1.20) |
+|---|---|---|---|---|---|---|
+| v2 | 1.0912 | 0.9956 | 0.8837 | 1.5008 | 33.6% | 25.8% |
+| v1 | 1.0388 | 1.0000 | 0.9791 | 1.2611 | 15.3% | 9.7% |
 
-**Real data** — Binance public 15m klines (ETHBTC, SOLBTC, RAY derived from
-RAYUSDT/BTCUSDT), 13 non-overlapping 72h windows, 2026-10-30 → 2026-12-05,
-a stretch where alts mostly lost ground to BTC:
-
-| | mean | median | min |
-|---|---|---|---|
-| This bot | 0.9948 | 0.9966 | 0.9794 |
-| EMA 8/32 crossover | ≈0.83 | — | 0.7573 |
-| Hold BTC | 1.0000 | 1.0000 | 1.0000 |
-
-In a hostile alt-vs-BTC tape the bot mostly sits in BTC and bleeds ~0.5% to
-fees/false starts, versus ~17% for the naive crossover. Parameters were
-chosen from a grid sweep (exposure × brake × trailing multiple × entry
-hurdle) optimizing worst-case (5th percentile) score on synthetic regimes,
-with a deliberate tilt toward the higher-upside end of the robust plateau
-since only the top places pay.
+**Real data** — Binance 15m klines (ETHBTC, SOLBTC, RAYBTC), 78 windows of
+288 steps (stride 48), 2026-10-30 → 12-05, a stretch where alts mostly
+lost ground to BTC. On the 12 windows where some asset's buy-and-hold
+score exceeded 1.03, v2 averages 1.0184 (max 1.1125) vs v1's 0.9905
+(max 1.0017). On all 78 windows v2 averages 0.9633 vs v1's 0.9956: v2
+bleeds more in flat/down windows (p5 0.879 vs 0.98) — the explicit cost of
+tournament aggression, since only the top 3 of ~14.5k entries pay and
+flat-window winning scores sit above anything a sit-out bot reaches.
+Parameters were selected on train splits (synthetic seeds 1–20, real
+windows starting before 2026-11-20) by a tail/expected-prize objective
+and validated on held-out splits above.
 
 ## Run it
 
@@ -82,8 +86,9 @@ since only the top places pay.
 node main.ts              # CLI demo on synthetic data (terminal only;
                           # with piped stdin it speaks the line protocol)
 node fetch-data.ts        # download real Binance klines into data/
-node backtest.ts eval     # synthetic + real evaluation vs baselines
-node backtest.ts sweep    # parameter grid sweep (robustness)
+node backtest.ts eval     # synthetic + real evaluation
+node backtest.ts practice <kitdir>   # kit practice window score
+node backtest.ts sweep    # small parameter sweep
 ```
 
 Grade on the kit's practice window exactly as the server does, from the
@@ -97,10 +102,10 @@ Requires Node ≥ 22.18 (erasable-syntax TypeScript, no dependencies).
 
 ## Files
 
-- `main.ts` — the bot (entry point: line-protocol runner plus `createBot` /
-  `planOrders` batch interface for the backtest)
+- `main.ts` — the bot (entry point: line-protocol runner plus batch
+  adapter for the backtest)
 - `STRATEGY.md` — how the bot decides (required by the bounty rules)
-- `backtest.ts` — simulator, synthetic regimes, baselines, sweep
+- `backtest.ts` — exact-integer simulator, synthetic regimes, evaluation
 - `fetch-data.ts` — optional real-data downloader (not used at runtime)
 - `LICENSE` — MIT
 

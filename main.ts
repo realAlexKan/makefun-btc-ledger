@@ -1,29 +1,32 @@
-// BTC Ledger — "Trade 3 Assets, Keep the Most BTC" (btc-ledger/v1)
+// BTC Ledger — "Trade 3 Assets, Keep the Most BTC" (btc-ledger/v1), v2.
 //
 // Paper-trading bot: start with 1 BTC, trade ETH/SOL/RAY priced in BTC on
 // 15-minute candles, long-only spot, 0.3% fee per side.
 // Score = final BTC * (1 - max peak-to-trough drawdown).
 //
-// Design philosophy: the score punishes both overtrading (0.6% round-trip
-// fees) and drawdowns (multiplicative penalty), so the default position is
-// BTC itself. Capital is deployed only into strong, confirmed, multi-
-// timeframe uptrends, sized by volatility, capped in total, protected by a
-// trailing stop and a portfolio drawdown brake, and flattened before the
-// window ends. Few parameters, all with economic meaning.
+// Design (v2): the graded window is a future 72h window with no warmup
+// candles, and only the top places pay, so the bot is built to (a) detect a
+// trend within the first hours using close-based momentum, (b) probe with a
+// tight stop, add to full size only after the position proves itself, then
+// hold through ordinary pullbacks with catastrophic-only exits, and
+// (c) grind small mean-reversion probes in range conditions when no trend
+// is present. All indicators are close-based: this feed's highs/lows are
+// widened ratio extremes (asset high over BTC low), so high/low ATR and
+// high-breakouts are miscalibrated for it; close-to-close volatility and
+// close breakouts are used instead. Drawdown is budgeted explicitly:
+// probe sizes shrink after losing probes, entries stop at a 5.5% equity
+// drawdown, and stale probes are exited so a late-window trend can still
+// be taken at size.
 //
-// Interface: the grader speaks agent-fun/btc-ledger/v1 — NDJSON on stdin/stdout,
-// one candle line in ({"asset","t","open","high","low","close","volume"} with
-// prices as pBTC integer strings), exactly one decision line out per candle
+// Interface: agent-fun/btc-ledger/v1 — NDJSON on stdin/stdout, one candle
+// line in ({"asset","t","open","high","low","close","volume"} with prices
+// as pBTC integer strings), exactly one decision line out per candle
 // ({"action":"hold"} | {"action":"buy","pct":N} | {"action":"sell","pct":N},
-// N a whole percent 20–100 of total holdings, filled at the asset's next open
-// with a 0.3% fee). Run as `node main.ts` with piped stdin, this file speaks
-// that protocol (see createStreamBot below); run in a terminal it prints a
-// synthetic demo instead. The batch interface createBot().onCandle(ctx) ->
-// Order[] is retained for backtest.ts, which drives the same strategy logic
-// over full candle sets. The streaming adapter mirrors the harness market:
-// it simulates fills, fees and total holdings itself, answers each asset's
-// line as it arrives (ETH, then SOL, then RAY within a step), sizes buys as
-// whole percents of holdings, and exits with sell 100 (whole position).
+// N a whole percent 20–100 of total holdings, filled at the asset's next
+// open with a 0.3% fee). The bot simulates the harness market itself
+// (cash, quantities, pending fills at next opens, orders rejected when the
+// asset skips a step) so its sizing tracks the grader's. A batch interface
+// (createBot().onCandle) drives the same logic for backtest.ts.
 //
 // Deterministic, no network, no randomness. Erasable-syntax TypeScript only.
 
@@ -52,303 +55,170 @@ export interface BotContext {
 }
 
 export interface Params {
-  emaFast: number;
-  emaSlow: number;
-  emaTrend: number;
-  breakoutLookback: number;
-  hurdle: number; // min (emaFast-emaSlow)/price to enter
-  atrMin: number; // min ATR% to enter
-  atrMax: number; // max ATR% to enter
-  volMult: number; // volume must exceed volMult * SMA20(volume)
-  maxExposure: number; // cap on total deployed fraction of equity
-  maxPerAsset: number; // cap per asset fraction of equity
-  targetVol: number; // per-position vol target (ATR% basis)
-  trailMult: number; // trailing stop = trailMult * ATR%
-  trailMin: number;
-  trailMax: number;
-  hardStop: number; // per-position hard stop from entry price
-  timeStopCandles: number; // exit stale positions after this many candles
-  timeStopMinGain: number;
-  brakeDrawdown: number; // portfolio peak-to-trough that triggers flatten+halt
-  brakeHaltCandles: number;
-  cooldownCandles: number; // per-asset re-entry cooldown after exit
-  noEntryLastCandles: number; // no new entries in final N candles
-  flattenLastCandles: number; // flatten everything in final N candles
-  minHoldCandles: number; // minimum hold before non-stop exits
+  // trend entry
+  minHist: number; // min candles before trend entries
+  retShortThr: number; // 24-step return must exceed this
+  retMidThr: number; // 48-step return must exceed this
+  ret96MinEntry: number; // 96-step return must exceed this (-1 disables)
+  emaGate: number; // price must be above this EMA
+  requireBreakout: boolean; // require close above prior breakoutLook closes
+  breakoutLook: number;
+  breadthMin: number; // min assets with ret48 > breadthRet (0 disables)
+  breadthRet: number;
+  soloRetMid: number; // breadth waived when own ret48 exceeds this
+  rankMargin: number; // enter only if own ret48 is within this of the best
+  volMax: number; // max close-based 15m vol (sd of log returns) to enter
+  // sizing
+  probeBase: number; // initial trend position, % of holdings
+  probeStrong: number; // initial size when ret48 > strongRetMid
+  strongRetMid: number;
+  lateStrongBoost: boolean; // strong size becomes 100 in the final 120 steps
+  lossShrink: number; // probe size multiplier per prior losing probe
+  maxProbes: number; // max trend probes per window
+  // trend exits / adds
+  probeStop: number; // stop before the add, from entry
+  addProfit: number; // add when profit exceeds this...
+  addRetMid: number; // ...and ret48 exceeds this...
+  addMinHeld: number; // ...after at least this many steps...
+  addWithin: number; // ...and within this many steps of entry
+  hardStop: number; // stop after the add, from average entry
+  profitLockGain: number; // profit lock arms above this peak gain
+  profitLockGiveback: number; // exit if price falls this far below peak close
+  staleSteps: number; // exit positions older than this with profit < staleMinGain
+  staleMinGain: number;
+  switchMargin: number; // switch when another asset's ret48 leads by this
+  // drawdown budget
+  ddNoEntry: number; // no new entries at/above this equity drawdown
+  cooldown: number; // per-asset re-entry cooldown after exit
+  // mean-reversion probes (range conditions only)
+  mrEnabled: boolean;
+  mrDip: number; // buy when price < EMA(mrEma) * (1 - mrDip)
+  mrSize: number;
+  mrTake: number; // take profit
+  mrStop: number;
+  mrMaxHold: number;
+  mrVolMax: number;
+  mrRet96Min: number; // only when ret96 above this (not a downtrend)
+  mrMaxTrades: number;
+  mrLossBudget: number; // stop MR after this cumulative loss (fraction of equity)
+  mrEma: number;
+  // window management
+  noEntryLast: number; // no new entries in final N steps
+  flattenLast: number; // flatten in final N steps
   feeRate: number;
 }
 
 export const DEFAULT_PARAMS: Params = {
-  emaFast: 8,
-  emaSlow: 32,
-  emaTrend: 96,
-  breakoutLookback: 24,
-  hurdle: 0.006,
-  atrMin: 0.0005,
-  atrMax: 0.012,
-  volMult: 1.15,
-  maxExposure: 0.7,
-  maxPerAsset: 0.4,
-  targetVol: 0.004,
-  trailMult: 1.8,
-  trailMin: 0.008,
-  trailMax: 0.025,
-  hardStop: 0.02,
-  timeStopCandles: 48,
-  timeStopMinGain: 0.003,
-  brakeDrawdown: 0.025,
-  brakeHaltCandles: 48,
-  cooldownCandles: 8,
-  noEntryLastCandles: 16,
-  flattenLastCandles: 4,
-  minHoldCandles: 4,
+  minHist: 16,
+  retShortThr: 0.01,
+  retMidThr: 0.012,
+  ret96MinEntry: -1,
+  emaGate: 21,
+  requireBreakout: true,
+  breakoutLook: 48,
+  breadthMin: 2,
+  breadthRet: 0.005,
+  soloRetMid: 0.025,
+  rankMargin: 0.003,
+  volMax: 0.009,
+  probeBase: 65,
+  probeStrong: 85,
+  strongRetMid: 0.03,
+  lateStrongBoost: true,
+  lossShrink: 0.85,
+  maxProbes: 4,
+  probeStop: 0.03,
+  addProfit: 0.012,
+  addRetMid: 0.025,
+  addMinHeld: 6,
+  addWithin: 48,
+  hardStop: 0.05,
+  profitLockGain: 0.05,
+  profitLockGiveback: 0.04,
+  staleSteps: 64,
+  staleMinGain: 0.005,
+  switchMargin: 0.02,
+  ddNoEntry: 0.055,
+  cooldown: 6,
+  mrEnabled: true,
+  mrDip: 0.012,
+  mrSize: 30,
+  mrTake: 0.011,
+  mrStop: 0.016,
+  mrMaxHold: 36,
+  mrVolMax: 0.0055,
+  mrRet96Min: -0.02,
+  mrMaxTrades: 4,
+  mrLossBudget: 0.015,
+  mrEma: 32,
+  noEntryLast: 6,
+  flattenLast: 2,
   feeRate: 0.003,
 };
 
 const ASSETS = ["ETH", "SOL", "RAY"];
-
-function emaSeries(values: number[], period: number): number[] {
-  const k = 2 / (period + 1);
-  const out: number[] = new Array(values.length).fill(NaN);
-  let prev = NaN;
-  for (let i = 0; i < values.length; i++) {
-    if (i === period - 1) {
-      let s = 0;
-      for (let j = 0; j < period; j++) s += values[j];
-      prev = s / period;
-      out[i] = prev;
-    } else if (i >= period) {
-      prev = values[i] * k + prev * (1 - k);
-      out[i] = prev;
-    }
-  }
-  return out;
-}
-
-function atrSeries(candles: Candle[], period: number): number[] {
-  const out: number[] = new Array(candles.length).fill(NaN);
-  let prev = NaN;
-  for (let i = 1; i < candles.length; i++) {
-    const c = candles[i];
-    const pc = candles[i - 1].c;
-    const tr = Math.max(c.h - c.l, Math.abs(c.h - pc), Math.abs(c.l - pc));
-    if (i === period) {
-      // seed with simple average of first `period` TRs
-      let s = 0;
-      for (let j = 1; j <= period; j++) {
-        const cc = candles[j];
-        const ppc = candles[j - 1].c;
-        s += Math.max(cc.h - cc.l, Math.abs(cc.h - ppc), Math.abs(cc.l - ppc));
-      }
-      prev = s / period;
-      out[i] = prev;
-    } else if (i > period) {
-      prev = (prev * (period - 1) + tr) / period;
-      out[i] = prev;
-    }
-  }
-  return out;
-}
-
-interface AssetState {
-  entryIndex: number;
-  entryPrice: number;
-  peakClose: number;
-  lastExitIndex: number;
-}
-
-export function createBot(params?: Partial<Params>) {
-  const p: Params = { ...DEFAULT_PARAMS, ...(params || {}) };
-  const state: Record<string, AssetState> = {};
-  for (const a of ASSETS) state[a] = { entryIndex: -1, entryPrice: 0, peakClose: 0, lastExitIndex: -1000000 };
-  let peakEquity = 1;
-  let haltUntil = -1;
-  let brakeCount = 0;
-
-  function onCandle(ctx: BotContext): Order[] {
-    const orders: Order[] = [];
-    const i = ctx.index;
-    const total = ctx.totalCandles || 0;
-    const remaining = total > 0 ? total - 1 - i : Infinity;
-    const equity = Math.max(ctx.equityBtc, 1e-12);
-
-    if (equity > peakEquity) peakEquity = equity;
-    const drawdown = peakEquity > 0 ? 1 - equity / peakEquity : 0;
-
-    const deployed = ASSETS.reduce((s, a) => s + (ctx.positions[a] || 0), 0);
-
-    // Drawdown brake: flatten everything and halt new entries.
-    if (drawdown >= p.brakeDrawdown && deployed > 0) {
-      for (const a of ASSETS) {
-        const pos = ctx.positions[a] || 0;
-        if (pos > 0) orders.push({ asset: a, side: "sell", btcAmount: pos });
-        state[a].entryIndex = -1;
-        state[a].lastExitIndex = i;
-      }
-      haltUntil = i + p.brakeHaltCandles;
-      brakeCount++;
-      peakEquity = equity; // reset peak so we don't retrigger forever
-      return orders;
-    }
-
-    // End-of-window flatten.
-    if (remaining <= p.flattenLastCandles) {
-      for (const a of ASSETS) {
-        const pos = ctx.positions[a] || 0;
-        if (pos > 0) orders.push({ asset: a, side: "sell", btcAmount: pos });
-        state[a].entryIndex = -1;
-      }
-      return orders;
-    }
-
-    // Per-asset indicators and exits.
-    const signals: Record<string, { strength: number; atrPct: number }> = {};
-    for (const a of ASSETS) {
-      const candles = ctx.candles[a] || [];
-      const n = candles.length;
-      if (n < p.emaTrend + 2) continue;
-      const closes = candles.map((c) => c.c);
-      const ef = emaSeries(closes, p.emaFast);
-      const es = emaSeries(closes, p.emaSlow);
-      const et = emaSeries(closes, p.emaTrend);
-      const atr = atrSeries(candles, 14);
-      const li = n - 1;
-      const price = closes[li];
-      const atrPct = atr[li] / price;
-      const st = state[a];
-      const pos = ctx.positions[a] || 0;
-
-      if (pos > 0 && st.entryIndex >= 0) {
-        if (price > st.peakClose) st.peakClose = price;
-        const held = i - st.entryIndex;
-        const trail = Math.min(p.trailMax, Math.max(p.trailMin, p.trailMult * atrPct));
-        let exit = false;
-        if (price <= st.entryPrice * (1 - p.hardStop)) exit = true;
-        else if (price <= st.peakClose * (1 - trail)) exit = true;
-        else if (held >= p.minHoldCandles && ef[li] < es[li]) exit = true;
-        else if (held >= p.timeStopCandles && price < st.entryPrice * (1 + p.timeStopMinGain)) exit = true;
-        if (exit) {
-          orders.push({ asset: a, side: "sell", btcAmount: pos });
-          st.entryIndex = -1;
-          st.lastExitIndex = i;
-          continue;
-        }
-        continue; // hold; no pyramiding
-      }
-
-      // Entry evaluation (flat only).
-      if (i < haltUntil) continue;
-      if (remaining <= p.noEntryLastCandles) continue;
-      if (i - st.lastExitIndex < p.cooldownCandles) continue;
-      if (!(price > es[li] && ef[li] > es[li] && price > et[li])) continue;
-      // Trend must still be rising, not just above a flattening long EMA.
-      if (!(et[li] > et[li - 24] * 1.0005)) continue;
-      // Require real 8h momentum, not a one-candle poke.
-      if (!(price > closes[li - 32] * 1.008)) continue;
-      const strength = (ef[li] - es[li]) / price;
-      if (strength < p.hurdle) continue;
-      if (!(atrPct >= p.atrMin && atrPct <= p.atrMax)) continue;
-      // Breakout: close strictly above the prior lookback high.
-      let hh = -Infinity;
-      for (let j = Math.max(0, li - p.breakoutLookback); j < li; j++) hh = Math.max(hh, candles[j].h);
-      if (price <= hh) continue;
-      // Volume confirmation when volume data is present.
-      let volSum = 0;
-      let volN = 0;
-      for (let j = Math.max(0, li - 20); j < li; j++) { volSum += candles[j].v; volN++; }
-      const volAvg = volN > 0 ? volSum / volN : 0;
-      if (volAvg > 0 && candles[li].v < p.volMult * volAvg) continue;
-      signals[a] = { strength, atrPct };
-    }
-
-    // Size entries: rank by strength, volatility-scale, cap total exposure.
-    const ranked = Object.keys(signals).sort((x, y) => signals[y].strength - signals[x].strength);
-    let room = p.maxExposure * equity - deployed;
-    // After a brake, re-enter at half size until equity makes a new peak.
-    const sizeScale = brakeCount > 0 && equity < peakEquity * 0.999 ? 0.5 : 1;
-    for (const a of ranked) {
-      if (room <= equity * 0.02) break;
-      const { atrPct } = signals[a];
-      let frac = Math.min(p.maxPerAsset, (p.targetVol / Math.max(atrPct, 1e-6)) * 0.25);
-      frac = Math.max(0.1, Math.min(p.maxPerAsset, frac)) * sizeScale;
-      const amount = Math.min(frac * equity, room, ctx.cashBtc * 0.98);
-      if (amount < equity * 0.02) continue;
-      orders.push({ asset: a, side: "buy", btcAmount: amount });
-      const candles = ctx.candles[a];
-      state[a].entryIndex = i;
-      state[a].entryPrice = candles[candles.length - 1].c;
-      state[a].peakClose = state[a].entryPrice;
-      room -= amount;
-    }
-    return orders;
-  }
-
-  return { onCandle, params: p };
-}
-
-// Convenience: run the bot over full candle sets and return the order stream
-// per candle index (used by the backtest harness and CLI demo).
-export function planOrders(
-  candles: Record<string, Candle[]>,
-  params?: Partial<Params>
-): { index: number; orders: Order[] }[] {
-  const bot = createBot(params);
-  const total = Math.min(...ASSETS.map((a) => (candles[a] || []).length));
-  const out: { index: number; orders: Order[] }[] = [];
-  // Equity tracking here is illustrative (no fills); use backtest.ts for scoring.
-  for (let i = 0; i < total; i++) {
-    const slice: Record<string, Candle[]> = {};
-    for (const a of ASSETS) slice[a] = candles[a].slice(0, i + 1);
-    const orders = bot.onCandle({ index: i, totalCandles: total, candles: slice, equityBtc: 1, cashBtc: 1, positions: {} });
-    if (orders.length) out.push({ index: i, orders });
-  }
-  return out;
-}
-
-// ---------------------------------------------------------------------------
-// Streaming protocol runner (agent-fun/btc-ledger/v1).
-//
-// The harness sends one candle line per asset per 15-minute step (ETH, SOL,
-// RAY order) and reads exactly one decision per line before sending the next.
-// Decisions are whole percents (20–100) of total holdings E (BTC balance plus
-// positions at their latest closes, as of the line being answered); a buy
-// spends floor(E*N/100) and fills at the asset's next open less the 0.3% fee,
-// a sell sells that much at the latest close (or the whole position when that
-// is as much or more) and fills at the next open. An order whose asset has
-// no candle at the next step, or decided on the last step, does not fill.
-// The window is 288 steps in both the practice and final phases.
-//
-// This adapter keeps the strategy above intact and re-expresses it per line:
-// it simulates the portfolio (cash, quantities, pending fills) itself,
-// evaluates exits and entries for the line's asset with the same indicators
-// and thresholds, converts entry sizing to a whole percent of holdings
-// (clamped to the protocol's 20% minimum trade), and exits with sell 100.
-// Two sequencing differences from the batch interface are inherent to the
-// protocol: same-step entries are decided in line order (ETH first) rather
-// than ranked across assets, and the drawdown brake, detected on a step's
-// closing equity, sells on the following step's lines. Volume is always "0"
-// in this feed, so the volume-confirmation check passes (volAvg is 0), as in
-// createBot. Deterministic: no randomness, no clock, no network.
-
 const TOTAL_STEPS = 288;
 const STEP_MS = 900000;
 
 export type Decision = { action: "hold" } | { action: "buy" | "sell"; pct: number };
 
+interface Bar { o: number; h: number; l: number; c: number }
+
+function closesOf(bars: Bar[]): number[] { return bars.map((b) => b.c); }
+
+function retOver(cs: number[], look: number): number {
+  const n = cs.length;
+  const L = Math.min(look, n - 1);
+  if (L < 1) return 0;
+  return cs[n - 1] / cs[n - 1 - L] - 1;
+}
+
+// Recursive EMA seeded at the first close, so it is defined from the start
+// of the window (the graded window has no warmup candles).
+function emaLast(cs: number[], period: number): number {
+  if (!cs.length) return NaN;
+  const k = 2 / (period + 1);
+  let e = cs[0];
+  for (let i = 1; i < cs.length; i++) e = cs[i] * k + e * (1 - k);
+  return e;
+}
+
+// Close-to-close volatility: sd of the last `look` log returns. Used
+// instead of high/low ATR because this feed's highs/lows are widened
+// ratio extremes, which inflate ATR several-fold over close volatility.
+function volClose(cs: number[], look = 32): number {
+  const n = cs.length;
+  const L = Math.min(look, n - 1);
+  if (L < 4) return NaN;
+  const rs: number[] = [];
+  for (let i = n - L; i < n; i++) rs.push(Math.log(cs[i] / cs[i - 1]));
+  const m = rs.reduce((s, v) => s + v, 0) / rs.length;
+  return Math.sqrt(rs.reduce((s, v) => s + (v - m) ** 2, 0) / rs.length);
+}
+
+function closeBreakout(cs: number[], look: number): boolean {
+  const n = cs.length;
+  const L = Math.min(look, n - 1);
+  if (L < 2) return false;
+  let hh = -Infinity;
+  for (let j = n - 1 - L; j < n - 1; j++) hh = Math.max(hh, cs[j]);
+  return cs[n - 1] > hh;
+}
+
 interface PendingOrder {
   side: "buy" | "sell";
   pct: number;
   spendBtc: number; // buy: BTC spend fixed at decision time
-  qtyToSell: number; // sell: units to sell (whole position for pct 100)
+  qtyToSell: number; // sell: units to sell (whole position)
   decidedStep: number;
   decidedT: number;
 }
 
 interface StreamAsset {
-  candles: Candle[];
-  qty: number; // units held
-  latestClose: number; // BTC price, 0 before the first line
-  entryStep: number;
+  bars: Bar[];
+  qty: number;
+  latestClose: number;
+  entryStep: number; // step of latest buy fill
   entryPrice: number;
   peakClose: number;
   lastExitStep: number;
@@ -359,25 +229,27 @@ export function createStreamBot(params?: Partial<Params>) {
   const p: Params = { ...DEFAULT_PARAMS, ...(params || {}) };
   const assets: Record<string, StreamAsset> = {};
   for (const a of ASSETS) {
-    assets[a] = { candles: [], qty: 0, latestClose: 0, entryStep: -1, entryPrice: 0, peakClose: 0, lastExitStep: -1000000, pending: null };
+    assets[a] = { bars: [], qty: 0, latestClose: 0, entryStep: -1, entryPrice: 0, peakClose: 0, lastExitStep: -1000000, pending: null };
   }
   let cash = 1;
   let peakEquity = 1;
-  let haltUntilStep = -1;
-  let brakeCount = 0;
-  let brakeActive = false;
   let firstT: number | null = null;
   let currentStep = -1;
+  let lastFinalized = -1;
+  let probesUsed = 0;
+  let losingProbes = 0;
+  let mrTrades = 0;
+  let mrPnl = 0;
+  const avgEntry: Record<string, number> = { ETH: 0, SOL: 0, RAY: 0 };
+  const entryStep0: Record<string, number> = { ETH: -1, SOL: -1, RAY: -1 };
+  const added: Record<string, boolean> = { ETH: false, SOL: false, RAY: false };
+  const kind: Record<string, string> = { ETH: "", SOL: "", RAY: "" }; // "trend" | "mr"
+  const entryEquity: Record<string, number> = { ETH: 1, SOL: 1, RAY: 1 };
 
   const equityNow = (): number => {
     let e = cash;
     for (const a of ASSETS) e += assets[a].qty * assets[a].latestClose;
     return e;
-  };
-  const deployedNow = (): number => {
-    let d = 0;
-    for (const a of ASSETS) d += assets[a].qty * assets[a].latestClose;
-    return d;
   };
   const pendingBuySpend = (): number => {
     let s = 0;
@@ -387,24 +259,46 @@ export function createStreamBot(params?: Partial<Params>) {
     }
     return s;
   };
-
-  // Step-close equity bookkeeping, run when the first line of a new step
-  // arrives, before that step's fills: update the equity peak and trip the
-  // drawdown brake exactly as createBot does on its per-candle equity.
-  function finalizeStep(): void {
+  const ret48Of = (a: string): number => retOver(closesOf(assets[a].bars), 48);
+  const curDD = (): number => {
     const e = equityNow();
-    if (e > peakEquity) peakEquity = e;
-    const drawdown = peakEquity > 0 ? 1 - e / peakEquity : 0;
-    if (drawdown >= p.brakeDrawdown && deployedNow() > 0) {
-      brakeActive = true;
-      brakeCount++;
-      haltUntilStep = currentStep + p.brakeHaltCandles;
-      peakEquity = e; // reset peak so we don't retrigger forever
+    return peakEquity > 0 ? Math.max(0, 1 - e / peakEquity) : 0;
+  };
+
+  function trendGate(a: string): boolean {
+    const cs = closesOf(assets[a].bars);
+    if (cs.length < p.minHist) return false;
+    const price = cs[cs.length - 1];
+    if (!(retOver(cs, 24) > p.retShortThr && retOver(cs, 48) > p.retMidThr)) return false;
+    if (p.ret96MinEntry > -0.5 && !(retOver(cs, 96) > p.ret96MinEntry)) return false;
+    if (!(price > emaLast(cs, p.emaGate))) return false;
+    if (p.requireBreakout && !closeBreakout(cs, p.breakoutLook)) return false;
+    const vol = volClose(cs, 32);
+    if (!isNaN(vol) && vol > p.volMax) return false;
+    if (p.breadthMin > 0) {
+      let cnt = 0;
+      for (const b of ASSETS) if (ret48Of(b) > p.breadthRet) cnt++;
+      if (cnt < p.breadthMin && !(retOver(cs, 48) > p.soloRetMid)) return false;
     }
+    const myR = ret48Of(a);
+    for (const b of ASSETS) { if (b !== a && ret48Of(b) > myR + p.rankMargin) return false; }
+    return true;
   }
 
-  function sellAll(st: StreamAsset, step: number, t: number): Decision {
-    st.pending = { side: "sell", pct: 100, spendBtc: 0, qtyToSell: st.qty, decidedStep: step, decidedT: t };
+  function buyPct(asset: string, pct: number, t: number): Decision {
+    const st = assets[asset];
+    const E = Math.max(equityNow(), 1e-12);
+    let pc = Math.max(20, Math.min(100, Math.round(pct)));
+    const avail = cash - pendingBuySpend();
+    if ((E * pc) / 100 > avail) pc = Math.floor((avail / E) * 100);
+    if (pc < 20) return { action: "hold" };
+    st.pending = { side: "buy", pct: pc, spendBtc: (E * pc) / 100, qtyToSell: 0, decidedStep: currentStep, decidedT: t };
+    return { action: "buy", pct: pc };
+  }
+
+  function sellAll(asset: string, t: number): Decision {
+    const st = assets[asset];
+    st.pending = { side: "sell", pct: 100, spendBtc: 0, qtyToSell: st.qty, decidedStep: currentStep, decidedT: t };
     return { action: "sell", pct: 100 };
   }
 
@@ -423,16 +317,16 @@ export function createStreamBot(params?: Partial<Params>) {
     }
     const tMs = t as number;
     if (firstT === null) firstT = tMs;
+    const prevStep = currentStep;
     let step = Math.round((tMs - firstT) / STEP_MS);
     if (step < 0) step = 0;
-    if (step > currentStep) {
-      if (currentStep >= 0) finalizeStep();
-      currentStep = step;
-    }
+    currentStep = step;
     const st = assets[asset];
     const openPx = Number(open) / 1e12;
     const closePx = Number(close) / 1e12;
 
+    const preQty = st.qty;
+    const preCash = cash;
     // Fill this asset's pending order at this candle's open when this is the
     // very next step; an order whose asset skipped a step was rejected.
     if (st.pending !== null) {
@@ -457,101 +351,174 @@ export function createStreamBot(params?: Partial<Params>) {
       }
       st.pending = null;
     }
-
-    st.candles.push({ t: tMs, o: openPx, h: Number(high) / 1e12, l: Number(low) / 1e12, c: closePx, v: 0 });
+    st.bars.push({ o: openPx, h: Number(high) / 1e12, l: Number(low) / 1e12, c: closePx });
     st.latestClose = closePx;
 
-    const equity = Math.max(equityNow(), 1e-12);
+    // Bookkeeping on fills: average entry, position kind, realized PnL.
+    if (st.qty > preQty && st.entryStep === step) {
+      const addQty = st.qty - preQty;
+      avgEntry[asset] = preQty > 0 ? (avgEntry[asset] * preQty + openPx * addQty) / st.qty : openPx;
+      if (preQty === 0) { entryStep0[asset] = step; added[asset] = false; }
+    }
+    if (st.qty === 0 && preQty > 0) {
+      const pnl = (cash - preCash) / entryEquity[asset];
+      if (kind[asset] === "mr") mrPnl += pnl;
+      else if (kind[asset] === "trend" && pnl < 0) losingProbes++;
+      kind[asset] = "";
+    }
+    // Equity peak tracking at step transitions.
+    if (step > prevStep && prevStep >= 0 && lastFinalized < prevStep) {
+      lastFinalized = prevStep;
+      const e = equityNow();
+      if (e > peakEquity) peakEquity = e;
+    }
+
     const remaining = TOTAL_STEPS - 1 - step;
+    const cs = closesOf(st.bars);
+    const n = cs.length;
+    const price = closePx;
 
-    // Drawdown brake: sell everything as each held asset's line arrives.
-    if (brakeActive) {
-      if (st.qty > 0) return sellAll(st, step, tMs);
-      if (ASSETS.every((a) => assets[a].qty <= 0)) brakeActive = false;
-      return { action: "hold" };
-    }
-
-    // End-of-window flatten (the harness also liquidates at the end; selling
-    // into the last opens avoids relying on the final close alone).
-    if (remaining <= p.flattenLastCandles) {
-      if (st.qty > 0) return sellAll(st, step, tMs);
-      return { action: "hold" };
-    }
-
-    const candles = st.candles;
-    const n = candles.length;
-    if (n < p.emaTrend + 2) return { action: "hold" };
-    const closes = candles.map((x) => x.c);
-    const ef = emaSeries(closes, p.emaFast);
-    const es = emaSeries(closes, p.emaSlow);
-    const et = emaSeries(closes, p.emaTrend);
-    const atr = atrSeries(candles, 14);
-    const li = n - 1;
-    const price = closes[li];
-    const atrPct = atr[li] / price;
-
-    // Exits, identical conditions to createBot; a protocol sell of 100
-    // closes the whole position.
     if (st.qty > 0) {
-      if (st.entryStep < 0) {
-        st.entryStep = step;
-        st.entryPrice = price;
-        st.peakClose = price;
-      }
       if (price > st.peakClose) st.peakClose = price;
-      const held = step - st.entryStep;
-      const trail = Math.min(p.trailMax, Math.max(p.trailMin, p.trailMult * atrPct));
+      const entry = avgEntry[asset];
+      const profit = price / entry - 1;
+      const held = step - entryStep0[asset];
+      if (kind[asset] === "mr") {
+        const ema = emaLast(cs, p.mrEma);
+        let exit = false;
+        if (remaining <= p.flattenLast) exit = true;
+        else if (price <= entry * (1 - p.mrStop)) exit = true;
+        else if (price >= entry * (1 + p.mrTake)) exit = true;
+        else if (price >= ema) exit = true;
+        else if (held >= p.mrMaxHold) exit = true;
+        else if (trendGate(asset)) { kind[asset] = "trend"; added[asset] = false; entryStep0[asset] = step; probesUsed++; }
+        else if (ASSETS.some((b) => b !== asset && trendGate(b))) exit = true;
+        if (exit) return sellAll(asset, tMs);
+        if (kind[asset] === "trend") {
+          // Promoted MR position: add toward strong size.
+          const E = Math.max(equityNow(), 1e-12);
+          const posFrac = (st.qty * price) / E;
+          const addPct = Math.round((p.probeStrong / 100 - posFrac) * 100);
+          added[asset] = true;
+          if (addPct >= 20) return buyPct(asset, addPct, tMs);
+        }
+        return { action: "hold" };
+      }
+      // Trend position: catastrophic-only exits.
+      const peakGain = st.peakClose / entry - 1;
       let exit = false;
-      if (price <= st.entryPrice * (1 - p.hardStop)) exit = true;
-      else if (price <= st.peakClose * (1 - trail)) exit = true;
-      else if (held >= p.minHoldCandles && ef[li] < es[li]) exit = true;
-      else if (held >= p.timeStopCandles && price < st.entryPrice * (1 + p.timeStopMinGain)) exit = true;
-      if (exit) return sellAll(st, step, tMs);
-      return { action: "hold" }; // hold; no pyramiding
+      if (remaining <= p.flattenLast) exit = true;
+      else if (!added[asset] && price <= entry * (1 - p.probeStop)) exit = true;
+      else if (added[asset] && price <= entry * (1 - p.hardStop)) exit = true;
+      else if (added[asset] && peakGain > p.profitLockGain && price < st.peakClose * (1 - p.profitLockGiveback)) exit = true;
+      else if (held >= p.staleSteps && profit < p.staleMinGain) exit = true;
+      else if (profit < 0.005 && held >= 16) {
+        for (const b of ASSETS) {
+          if (b === asset) continue;
+          if (ret48Of(b) > ret48Of(asset) + p.switchMargin && trendGate(b)) { exit = true; break; }
+        }
+      }
+      if (exit) return sellAll(asset, tMs);
+      // Pyramid: add to full size once the probe proves itself.
+      if (!added[asset] && remaining > p.noEntryLast && held >= p.addMinHeld && held <= p.addWithin && profit > p.addProfit && retOver(cs, 48) > p.addRetMid) {
+        added[asset] = true;
+        const E = Math.max(equityNow(), 1e-12);
+        const posFrac = (st.qty * price) / E;
+        const addPct = Math.round((1 - posFrac) * 100);
+        if (addPct >= 20) return buyPct(asset, addPct, tMs);
+        return { action: "hold" };
+      }
+      return { action: "hold" };
     }
 
-    // Entry evaluation (flat only), identical signal conditions to createBot.
-    if (step < haltUntilStep) return { action: "hold" };
-    if (remaining <= p.noEntryLastCandles) return { action: "hold" };
-    if (step - st.lastExitStep < p.cooldownCandles) return { action: "hold" };
-    if (!(price > es[li] && ef[li] > es[li] && price > et[li])) return { action: "hold" };
-    if (!(et[li] > et[li - 24] * 1.0005)) return { action: "hold" };
-    if (!(price > closes[li - 32] * 1.008)) return { action: "hold" };
-    const strength = (ef[li] - es[li]) / price;
-    if (strength < p.hurdle) return { action: "hold" };
-    if (!(atrPct >= p.atrMin && atrPct <= p.atrMax)) return { action: "hold" };
-    let hh = -Infinity;
-    for (let j = Math.max(0, li - p.breakoutLookback); j < li; j++) hh = Math.max(hh, candles[j].h);
-    if (price <= hh) return { action: "hold" };
-    // Volume confirmation when volume data is present (this feed sends "0").
-    let volSum = 0;
-    let volN = 0;
-    for (let j = Math.max(0, li - 20); j < li; j++) { volSum += candles[j].v; volN++; }
-    const volAvg = volN > 0 ? volSum / volN : 0;
-    if (volAvg > 0 && candles[li].v < p.volMult * volAvg) return { action: "hold" };
-
-    // Size the entry: createBot's volatility-scaled fraction of equity,
-    // expressed as a whole percent of total holdings and clamped to the
-    // protocol's 20–100 range, then capped by remaining exposure room and
-    // by cash net of buys still waiting to fill (the harness rejects a buy
-    // whose spend exceeds that).
-    const sizeScale = brakeCount > 0 && equity < peakEquity * 0.999 ? 0.5 : 1;
-    let frac = Math.min(p.maxPerAsset, (p.targetVol / Math.max(atrPct, 1e-6)) * 0.25);
-    frac = Math.max(0.1, Math.min(p.maxPerAsset, frac)) * sizeScale;
-    let pct = Math.max(20, Math.min(100, Math.round(frac * 100)));
-    const roomFrac = p.maxExposure - deployedNow() / equity - pendingBuySpend() / equity;
-    if (pct / 100 > roomFrac) pct = Math.floor(roomFrac * 100);
-    if (pct < 20) return { action: "hold" };
-    const availableCash = cash - pendingBuySpend();
-    if ((equity * pct) / 100 > availableCash) pct = Math.floor((availableCash / equity) * 100);
-    if (pct < 20) return { action: "hold" };
-    const spendBtc = (equity * pct) / 100;
-    st.pending = { side: "buy", pct, spendBtc, qtyToSell: 0, decidedStep: step, decidedT: tMs };
-    return { action: "buy", pct };
+    // Flat: trend entry first, then mean-reversion probe.
+    if (remaining <= p.noEntryLast) return { action: "hold" };
+    if (step - st.lastExitStep < p.cooldown) return { action: "hold" };
+    if (ASSETS.some((a) => assets[a].qty > 0)) return { action: "hold" };
+    if (curDD() >= p.ddNoEntry) return { action: "hold" };
+    if (probesUsed < p.maxProbes && trendGate(asset)) {
+      probesUsed++;
+      kind[asset] = "trend";
+      entryEquity[asset] = Math.max(equityNow(), 1e-12);
+      const r48 = ret48Of(asset);
+      const strongSize = p.lateStrongBoost && remaining < 120 ? 100 : p.probeStrong;
+      let size = r48 > p.strongRetMid ? strongSize : p.probeBase;
+      if (r48 <= p.strongRetMid) size *= Math.pow(p.lossShrink, losingProbes);
+      return buyPct(asset, size, tMs);
+    }
+    if (p.mrEnabled && mrTrades < p.mrMaxTrades && mrPnl > -p.mrLossBudget && n >= p.mrEma + 2) {
+      const ema = emaLast(cs, p.mrEma);
+      const vol = volClose(cs, 32);
+      if (price < ema * (1 - p.mrDip) && cs[n - 1] > cs[n - 2] && retOver(cs, 96) > p.mrRet96Min && (isNaN(vol) || vol <= p.mrVolMax)) {
+        mrTrades++;
+        kind[asset] = "mr";
+        entryEquity[asset] = Math.max(equityNow(), 1e-12);
+        return buyPct(asset, p.mrSize, tMs);
+      }
+    }
+    return { action: "hold" };
   }
 
   return { decide, params: p };
 }
+
+// ---------------------------------------------------------------------------
+// Batch adapter for backtest.ts: drives the stream bot candle by candle and
+// expresses its decisions as Orders. The stream bot's own market simulation
+// is authoritative for sizing; orders are sized from the caller's equity.
+// ---------------------------------------------------------------------------
+
+export function createBot(params?: Partial<Params>) {
+  const stream = createStreamBot(params);
+  let fedUpTo = -1;
+  function onCandle(ctx: BotContext): Order[] {
+    const orders: Order[] = [];
+    const i = ctx.index;
+    if (i <= fedUpTo) return orders;
+    for (let s = fedUpTo + 1; s <= i; s++) {
+      for (const a of ASSETS) {
+        const c = ctx.candles[a][s];
+        if (!c) continue;
+        const line = JSON.stringify({
+          asset: a, t: c.t,
+          open: String(Math.max(1, Math.round(c.o * 1e12))),
+          high: String(Math.max(1, Math.round(c.h * 1e12))),
+          low: String(Math.max(1, Math.round(c.l * 1e12))),
+          close: String(Math.max(1, Math.round(c.c * 1e12))),
+          volume: "0",
+        });
+        const d = stream.decide(line);
+        if (s === i) {
+          if (d.action === "buy") orders.push({ asset: a, side: "buy", btcAmount: Math.min((ctx.equityBtc * d.pct) / 100, ctx.cashBtc) });
+          else if (d.action === "sell") orders.push({ asset: a, side: "sell", btcAmount: ctx.positions[a] || 0 });
+        }
+      }
+    }
+    fedUpTo = i;
+    return orders;
+  }
+  return { onCandle, params: stream.params };
+}
+
+export function planOrders(
+  candles: Record<string, Candle[]>,
+  params?: Partial<Params>
+): { index: number; orders: Order[] }[] {
+  const bot = createBot(params);
+  const total = Math.min(...ASSETS.map((a) => (candles[a] || []).length));
+  const out: { index: number; orders: Order[] }[] = [];
+  for (let i = 0; i < total; i++) {
+    const slice: Record<string, Candle[]> = {};
+    for (const a of ASSETS) slice[a] = candles[a].slice(0, i + 1);
+    const orders = bot.onCandle({ index: i, totalCandles: total, candles: slice, equityBtc: 1, cashBtc: 1, positions: {} });
+    if (orders.length) out.push({ index: i, orders });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Streaming protocol runner (agent-fun/btc-ledger/v1).
+// ---------------------------------------------------------------------------
 
 /** Every line of stdin, split on "\n" alone and decoded as UTF-8. */
 async function* stdinLines(): AsyncGenerator<string> {
@@ -569,8 +536,6 @@ async function* stdinLines(): AsyncGenerator<string> {
 async function runProtocol(): Promise<void> {
   const bot = createStreamBot();
   for await (const line of stdinLines()) {
-    // Wait for the pipe to take the answer before reading on: one line out
-    // per line in, in lockstep.
     if (!process.stdout.write(`${JSON.stringify(bot.decide(line))}\n`)) {
       await new Promise<void>((resolve) => process.stdout.once("drain", resolve));
     }
@@ -588,18 +553,18 @@ if (argv1.endsWith("main.ts")) {
       const rnd = () => { s = (s * 1103515245 + 12345) % 2147483648; return s / 2147483648; };
       const out: Candle[] = [];
       let price = 0.03;
-      for (let i = 0; i < 400; i++) {
+      for (let i = 0; i < 288; i++) {
         const shock = (rnd() - 0.5) * 2 * vol;
         const o = price;
         const c = price * (1 + drift + shock);
-        out.push({ t: i * 900000, o, h: Math.max(o, c) * 1.001, l: Math.min(o, c) * 0.999, c, v: 100 + rnd() * 100 });
+        out.push({ t: 1796084100000 + i * STEP_MS, o, h: Math.max(o, c) * 1.001, l: Math.min(o, c) * 0.999, c, v: 0 });
         price = c;
       }
       return out;
     };
     const demo = { ETH: mk(0.0012, 0.002, 42), SOL: mk(0.0002, 0.003, 7), RAY: mk(-0.0005, 0.004, 99) };
     const plan = planOrders(demo);
-    console.log("BTC Ledger demo — synthetic data, orders by candle index:");
+    console.log("BTC Ledger v2 demo — synthetic data, orders by candle index:");
     for (const step of plan.slice(0, 40)) console.log(step.index, JSON.stringify(step.orders));
     console.log(`total signal candles: ${plan.length}`);
   } else {
